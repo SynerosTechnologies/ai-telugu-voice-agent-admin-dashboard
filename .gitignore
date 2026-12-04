@@ -1,0 +1,16 @@
+# Dependencies & build output
+node_modules/
+dist/
+dist-ssr/
+.vite/
+
+# Local environment overrides
+.env
+.env.*
+!.env.example
+*.local
+
+# Logs & OS files
+npm-debug.log*
+.DS_Store
+Thumbs.db
