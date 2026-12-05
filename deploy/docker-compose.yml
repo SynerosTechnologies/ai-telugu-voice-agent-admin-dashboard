@@ -1,0 +1,26 @@
+# Dashboard web (nginx + the built app) on the voice-agent host. A separate
+# compose project that joins the voice agent's network; see the API repo's
+# deploy/docker-compose.yml for why the network is external.
+name: temple-dashboard-web
+
+services:
+  dashboard-web:
+    image: temple-dashboard-web:latest
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    mem_limit: 128m
+    networks:
+      - temple-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    # No published ports: the voice agent's Caddy proxies to dashboard-web:80.
+
+networks:
+  temple-net:
+    external: true
+    name: temple-voice-agent_temple-net
