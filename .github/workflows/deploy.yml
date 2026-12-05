@@ -1,0 +1,131 @@
+name: deploy
+
+# Builds on a GitHub-hosted runner as a check, then deploys on the voice-agent
+# host through a self-hosted runner registered for THIS repo
+# (deploy/install-runner.sh in the API repo works for both). The host is the
+# runner label in the repository variable DEPLOY_HOST (unset = aws-gpu-host).
+# The public name is the repository variable DASHBOARD_DOMAIN.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: dashboard-web-deploy
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+
+  deploy:
+    needs: build
+    runs-on: [self-hosted, "${{ vars.DEPLOY_HOST || 'aws-gpu-host' }}"]
+    timeout-minutes: 20
+    env:
+      COMPOSE_FILE: deploy/docker-compose.yml
+      NETWORK: temple-voice-agent_temple-net
+      IMAGE: temple-dashboard-web
+      DASHBOARD_DOMAIN: ${{ vars.DASHBOARD_DOMAIN || 'templedashboard.synerostechnologies.com' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The voice agent's Caddy must already import <sites.d>, and that folder must
+      # live outside the runner checkout (a checkout cleans untracked files).
+      - name: Preflight
+        id: pre
+        run: |
+          set -euo pipefail
+          docker network inspect "$NETWORK" >/dev/null 2>&1 \
+            || { echo "::error::Docker network $NETWORK not found. The voice-agent stack must be running on this host."; exit 1; }
+          cid=$(docker ps -q --filter label=com.docker.compose.project=temple-voice-agent --filter label=com.docker.compose.service=call-web)
+          [[ -n "$cid" ]] || { echo "::error::The voice agent's call-web (Caddy) container is not running."; exit 1; }
+          sites=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/caddy/sites.d"}}{{.Source}}{{end}}{{end}}' "$cid")
+          [[ -n "$sites" ]] || { echo "::error::call-web has no /etc/caddy/sites.d mount. Deploy the voice-agent change that adds it first."; exit 1; }
+          case "$sites" in */_work/*|*/actions-runner*) echo "::error::sites.d ($sites) is inside a runner checkout and would be wiped. Run host-setup.sh and redeploy the voice agent."; exit 1;; esac
+          echo "caddy=$cid" >> "$GITHUB_OUTPUT"
+          echo "sites=$sites" >> "$GITHUB_OUTPUT"
+
+      - name: Snapshot current image as :previous
+        run: |
+          docker tag "$IMAGE:latest" "$IMAGE:previous" 2>/dev/null \
+            && echo "tagged $IMAGE:previous" \
+            || echo "first deploy: nothing to snapshot"
+
+      - name: Build and start
+        run: |
+          set -euo pipefail
+          docker compose build
+          docker compose up -d --no-build --remove-orphans
+
+      - name: Wait until healthy
+        id: health
+        run: |
+          set -euo pipefail
+          cid=$(docker compose ps -q dashboard-web)
+          for i in $(seq 1 24); do
+            state=$(docker inspect -f '{{.State.Health.Status}}' "$cid" 2>/dev/null || echo none)
+            echo "attempt $i/24: $state"
+            [[ "$state" == healthy ]] && exit 0
+            sleep 5
+          done
+          echo "::error::dashboard-web did not become healthy"
+          docker compose logs --tail 60 dashboard-web || true
+          exit 1
+
+      - name: Roll back
+        if: failure() && steps.health.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          if docker image inspect "$IMAGE:previous" >/dev/null 2>&1; then
+            docker tag "$IMAGE:previous" "$IMAGE:latest"
+            docker compose up -d --no-build --force-recreate
+            echo "::warning::rolled back to the previous image"
+          else
+            echo "::error::first deploy: nothing to roll back to."
+          fi
+
+      # Reaching the API through nginx is a warning, not a failure: the web
+      # container is useful on its own, and the API is deployed from its own repo.
+      - name: Check the API through the proxy
+        run: |
+          cid=$(docker compose ps -q dashboard-web)
+          if docker exec "$cid" wget -qO- http://127.0.0.1/api/health >/dev/null 2>&1; then
+            echo "API reachable and healthy through nginx"
+          else
+            echo "::warning::/api/health did not answer 200 through nginx. Deploy or check the dashboard API."
+          fi
+
+      - name: Publish through Caddy
+        run: |
+          set -euo pipefail
+          sites='${{ steps.pre.outputs.sites }}'
+          caddy='${{ steps.pre.outputs.caddy }}'
+          sed "s|__DOMAIN__|$DASHBOARD_DOMAIN|g" deploy/dashboard.caddy.tmpl > "$sites/dashboard.caddy"
+          if ! docker exec "$caddy" caddy reload --config /etc/caddy/Caddyfile; then
+            rm -f "$sites/dashboard.caddy"
+            docker exec "$caddy" caddy reload --config /etc/caddy/Caddyfile || true
+            echo "::error::Caddy rejected the dashboard site; it was removed and the voice agent is unaffected."
+            exit 1
+          fi
+          echo "Caddy now serves https://$DASHBOARD_DOMAIN"
+
+      # DNS (an A record to the Elastic IP) is a one-time manual step, so a miss
+      # here is a warning. The certificate can take a minute on the first run.
+      - name: Check the public URL
+        run: |
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -m 15 -w '%{http_code}' "https://$DASHBOARD_DOMAIN/" || true)
+            echo "attempt $i/12: HTTP $code"
+            [[ "$code" == 200 ]] && exit 0
+            sleep 10
+          done
+          echo "::warning::https://$DASHBOARD_DOMAIN did not return 200. Check the Route53 A record and 'docker logs' of call-web."

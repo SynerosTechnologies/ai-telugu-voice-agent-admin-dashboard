@@ -1,0 +1,13 @@
+# Caddy site for the dashboard. The deploy workflow fills in __DOMAIN__ and
+# installs this as <sites.d>/dashboard.caddy, which the voice agent's Caddyfile
+# imports. Caddy gets the Let's Encrypt certificate for the name itself.
+__DOMAIN__ {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+	reverse_proxy dashboard-web:80
+}
